@@ -1,0 +1,891 @@
+%% =========================================================
+%  无人机群协同 vs 非协同 目标检测对比仿真  v4.0 (优化版)
+%
+%  v3.2 → v4.0 核心变更清单
+%  ──────────────────────────────────────────────────────────
+%  [G1] 图表示  : K×K 邻接矩阵 → 点集 V + 边集 E + 邻接表 adj
+%                 空间  O(K²) → O(K + E)
+%                 邻居遍历  O(K) → O(deg(v))
+%
+%  [G2] 路由算法: 线性扫描 Dijkstra → 二叉最大堆 Dijkstra
+%                 单源  O(K²) → O((K + E) log K)
+%                 全源  O(K³) → O(K(K + E) log K)
+%
+%  [G3] 路径缓存: Dijkstra 内直接构建完整路径
+%                 查询  O(K) 回溯 → O(1) 读取
+%
+%  [G4] 链路占用: K×K 密集矩阵 → 稀疏 containers.Map
+%                 空间  O(K²) → O(E_used)
+%
+%  功能完全兼容 v3.2: 相同随机种子下输出一致的仿真结果与图表
+%  MATLAB R2016b+    直接运行本脚本
+%% =========================================================
+clear; clc; close all;
+
+fprintf('╔════════════════════════════════════════════════════╗\n');
+fprintf('║  无人机群协同 vs 非协同 对比仿真 v4.0 (优化版)     ║\n');
+fprintf('║  点集-边集图 · 堆优化Dijkstra · EFT多跳负载均衡    ║\n');
+fprintf('╚════════════════════════════════════════════════════╝\n\n');
+
+% 固定随机种子，确保与 v3.2 完全可复现
+rng(42);
+
+%% =============================================
+%  共享参数（两算法完全一致，与 v3.2 相同）
+%% =============================================
+K         = 10;       % 无人机（UAV）数量
+tau       = 10;       % 时隙时长 (s)，每个调度周期的持续时间
+T_capture = 100;      % 采集持续时间 (s)，UAV 持续拍摄的总时长
+n_cap     = round(T_capture / tau);   % 采集阶段的时隙数 = T_capture / tau
+
+% ── 视频帧率：约 30fps ± 1fps 高斯漂移 ──────────────────
+fps_drift = 1;
+fps_base  = round(normrnd(30, fps_drift, [1,K]));
+
+% ── 图像帧参数 ──────────────────────────────────────────
+%   50KB × 8 / 1024 ≈ 0.39 Mbit/帧
+frame_Mb   = 50*8/1024;
+result_Mb  = frame_Mb;
+
+% ── GPU 处理时间 (s/帧) —— 5种推理模式 ──────────────────
+t_gpu_modes = repmat([0.056, 0.0938, 0.2023, 0.2199, 0.2268], K, 1);
+z_mode      = randi([1, size(t_gpu_modes,2)], 1, K);
+t_k         = arrayfun(@(k) t_gpu_modes(k, z_mode(k)), 1:K);
+
+% ── D2S 回传带宽（5G 专网，总 80Mbps 均分）──────────────
+e_D2S = (80/K) * ones(1, K);
+
+% ── UAV 机动性参数 ──────────────────────────────────────
+MOB.area   = 800;   MOB.v_max  = 5.0;
+MOB.v_min  = 1.0;   MOB.wp_tol = 20;
+
+% ── WiFi-7 信道模型参数 ────────────────────────────────
+W7.BW_max      = 500;    W7.d_half      = 60;
+W7.n_loss      = 3.0;    W7.sigma_sh    = 4.0;
+W7.BW_min      = 5.0;    W7.hop_penalty = 8.0;
+W7.d_eff = W7.d_half * (W7.BW_max/W7.BW_min - 1)^(1/W7.n_loss);
+
+%% =============================================
+%  生成共享帧率序列
+%% =============================================
+fps_sigma = fps_drift / sqrt(2);
+fps_seq   = zeros(K, n_cap);
+for k = 1:K
+    cur = fps_base(k);
+    for s = 1:n_cap
+        cur = round(cur + randn()*fps_sigma);
+        fps_seq(k,s) = cur;
+    end
+end
+frames_per_slot = max(1, round(fps_seq * tau));
+total_frames    = sum(frames_per_slot(:));
+
+%% =============================================
+%  [G1] 预计算轨迹与 D2D 图（边集表示）
+%% =============================================
+MAX_SLOTS = n_cap + 500;
+pre_pos   = zeros(MAX_SLOTS, K, 2);
+pre_graph = cell(MAX_SLOTS, 1);
+
+pos = rand(K,2)*MOB.area;  wp = rand(K,2)*MOB.area;
+spd = MOB.v_min + rand(K,1)*(MOB.v_max - MOB.v_min);
+
+fprintf('[预计算] 生成 %d 时隙轨迹与边集图...\n', MAX_SLOTS);
+total_edges = 0;
+for t = 1:MAX_SLOTS
+    [pos, wp, spd] = update_uav_pos(pos, wp, spd, tau, MOB);
+    pre_pos(t,:,:) = pos;
+    pre_graph{t}   = build_graph_edgelist(pos, K, W7);
+    total_edges    = total_edges + pre_graph{t}.n_edges;
+end
+avg_edges = total_edges / MAX_SLOTS;
+fprintf('  平均边数 |E|=%.1f  平均度=%.1f  满图上限=%d\n', ...
+    avg_edges, 2*avg_edges/K, K*(K-1)/2);
+
+%% =============================================
+%  打印配置摘要
+%% =============================================
+fprintf('\n[参数配置]\n');
+fprintf('  K=%d  tau=%ds  T_capture=%ds  n_cap=%d\n', K, tau, T_capture, n_cap);
+fprintf('  帧大小: %.3fMb  fps基准:[%s]\n', frame_Mb, num2str(fps_base));
+fprintf('  GPU模式: [%s]  处理时间: [%s]\n', num2str(z_mode), num2str(t_k,'%.4f '));
+fprintf('  D2S=%.1fMbps/机  d_eff≈%.0fm  总帧数=%d\n\n', e_D2S(1), W7.d_eff, total_frames);
+
+%% =============================================
+%  运行两种算法
+%% =============================================
+fprintf('>>> 算法A: 协同（堆Dijkstra + EFT均衡）\n');
+[resA, logA, eft_logA, sdA] = run_algo_v4(frames_per_slot, n_cap, K, tau, t_k, ...
+    pre_graph, e_D2S, frame_Mb, result_Mb, W7, true);
+fprintf('    完成:%ds  排空:%ds  本地:%d  卸载:%d  回传:%d\n\n', ...
+    resA.T_total*tau, (resA.T_total-n_cap)*tau, resA.total_loc, resA.total_off, resA.server_count);
+
+fprintf('>>> 算法B: 非协同（全本地）\n');
+[resB, logB, eft_logB, sdB] = run_algo_v4(frames_per_slot, n_cap, K, tau, t_k, ...
+    pre_graph, e_D2S, frame_Mb, result_Mb, W7, false);
+fprintf('    完成:%ds  排空:%ds  本地:%d  卸载:%d  回传:%d\n\n', ...
+    resB.T_total*tau, (resB.T_total-n_cap)*tau, resB.total_loc, resB.total_off, resB.server_count);
+
+%% =============================================
+%  对比摘要
+%% =============================================
+TA_s = resA.T_total*tau;  TB_s = resB.T_total*tau;
+delay_pct = (TB_s-TA_s)/TB_s*100;
+drain_A = TA_s-T_capture;  drain_B = TB_s-T_capture;
+drain_pct = max(0, (drain_B-drain_A)/max(drain_B,1)*100);
+
+fprintf('\n╔═══════════════════════════════════════════════════╗\n');
+fprintf('║  指标                  算法A(协同)   算法B(非协同) ║\n');
+fprintf('╠═══════════════════════════════════════════════════╣\n');
+fprintf('║  总完成时间(s)         %-13.0f %-11.0f ║\n', TA_s, TB_s);
+fprintf('║  排空阶段时间(s)       %-13.0f %-11.0f ║\n', drain_A, drain_B);
+fprintf('║  GPU本地计算帧         %-13d %-11d ║\n', resA.total_loc, resB.total_loc);
+fprintf('║  D2D多跳卸载帧         %-13d %-11d ║\n', resA.total_off, resB.total_off);
+fprintf('║  服务器回传帧          %-13d %-11d ║\n', resA.server_count, resB.server_count);
+fprintf('║  回传完成率            %-12.1f%% %-10.1f%% ║\n', ...
+    resA.server_count/total_frames*100, resB.server_count/total_frames*100);
+fprintf('╠═══════════════════════════════════════════════════╣\n');
+fprintf('║  ★ 总时延降低:         %-12.1f%% (节省%.0fs)   ║\n', delay_pct, TB_s-TA_s);
+fprintf('║    排空时延降低:       %-12.1f%% (节省%.0fs)   ║\n', drain_pct, drain_B-drain_A);
+fprintf('╚═══════════════════════════════════════════════════╝\n\n');
+
+%% =============================================
+%  可视化
+%% =============================================
+draw_results(logA, logB, resA, resB, n_cap, T_capture, K, tau, ...
+    fps_seq, total_frames, t_k, z_mode, eft_logA, eft_logB, ...
+    pre_graph, pre_pos, MOB, W7, delay_pct, TB_s-TA_s);
+
+fprintf('\n[生成逐时隙分析图，共%d张]\n', resA.T_total);
+draw_slot_figures(sdA, logA, pre_pos, pre_graph, n_cap, K, tau, ...
+    t_k, z_mode, frame_Mb, MOB, W7);
+
+fprintf('仿真完成!\n');
+
+
+%% #########################################################
+%%  局部函数
+%% #########################################################
+
+% ═════════════════════════════════════════════════════════
+% update_uav_pos — 随机航点模型位置更新
+% 复杂度: O(K)
+% ═════════════════════════════════════════════════════════
+function [pos, wp, spd] = update_uav_pos(pos, wp, spd, tau, MOB)
+    K = size(pos, 1);
+    for k = 1:K
+        dir  = wp(k,:) - pos(k,:);          % 指向航点方向
+        dist = norm(dir);                    % 到航点距离
+        travel = spd(k) * tau;               % 本时隙飞行距离
+        if dist <= travel                    % 到达航点
+            pos(k,:) = wp(k,:);
+            wp(k,:)  = rand(1,2) * MOB.area; % 新随机航点
+            spd(k)   = MOB.v_min + rand()*(MOB.v_max - MOB.v_min);
+        else                                 % 沿方向前进
+            pos(k,:) = pos(k,:) + (dir/dist)*travel;
+        end
+        pos(k,:) = max(0, min(MOB.area, pos(k,:)));  % 边界裁剪
+    end
+end
+
+% ═════════════════════════════════════════════════════════
+% [G1] build_graph_edgelist — 构建点集+边集+邻接表
+%
+%  WiFi-7 信道模型:
+%    bw = BW_max / (1 + (d/d_half)^n_loss) × 10^(ξ/10)
+%    ξ ~ N(0, σ_sh²)   断链: bw < BW_min → 不加入边集
+%
+%  输出 struct G:
+%    G.V(K×1)        点集
+%    G.E(M×3)        边集 [u,v,bw]，u<v
+%    G.adj{k}(N×2)   邻接表 [邻居,带宽]
+%    G.n_edges        |E|
+%    G.deg(K×1)       各节点度
+%
+%  复杂度: 时间 O(K²), 空间 O(K+E)
+% ═════════════════════════════════════════════════════════
+function G = build_graph_edgelist(pos, K, W7)
+    G.V = (1:K)';
+    edges = zeros(K*(K-1)/2, 3);       % 预分配上界
+    cnt = 0;
+    adj = cell(K,1);
+    for k = 1:K, adj{k} = zeros(0,2); end
+
+    for i = 1:K
+        for j = i+1:K
+            d = norm(pos(i,:) - pos(j,:));
+            bw_det = W7.BW_max / (1 + (d/W7.d_half)^W7.n_loss);  % 路径损耗
+            xi     = randn() * W7.sigma_sh;                       % 阴影衰落(dB)
+            bw_ij  = bw_det * 10^(xi/10);                         % 线性域
+            bw_ij  = max(0, min(W7.BW_max, bw_ij));               % 裁剪
+            if bw_ij < W7.BW_min, continue; end                   % 断链
+
+            cnt = cnt + 1;
+            edges(cnt,:) = [i, j, bw_ij];          % 边集
+            adj{i} = [adj{i}; j, bw_ij];           % 邻接表(双向)
+            adj{j} = [adj{j}; i, bw_ij];
+        end
+    end
+    G.E       = edges(1:cnt,:);
+    G.adj     = adj;
+    G.n_edges = cnt;
+    G.deg     = cellfun(@(a) size(a,1), adj);
+end
+
+% ═════════════════════════════════════════════════════════
+% graph_to_matrix — 边集→K×K矩阵（仅供绘图热力图）
+% 复杂度: O(E)
+% ═════════════════════════════════════════════════════════
+function bw_mat = graph_to_matrix(G, K)
+    bw_mat = zeros(K,K);
+    for ei = 1:G.n_edges
+        u = G.E(ei,1); v = G.E(ei,2); w = G.E(ei,3);
+        bw_mat(u,v) = w;  bw_mat(v,u) = w;
+    end
+end
+
+% ═════════════════════════════════════════════════════════
+% [G2] build_routing_heap — 二叉最大堆 Dijkstra
+%
+%  路由代价: score = bottleneck_bw − hop_penalty × hops
+%  目标: 最大化 score (高带宽 + 少跳数)
+%
+%  核心步骤(单源):
+%    1. 初始化 score[src]=∞, 其余=-∞, 建堆
+%    2. 弹出堆顶 u (score最大)              O(log K)
+%    3. 遍历 adj{u} 松弛邻居               O(deg(u))
+%    4. 更新堆中邻居的 score               O(log K)
+%    5. 回溯 parent[] 构建完整路径
+%
+%  复杂度:
+%    单源: O((K + E) log K)
+%    全源: O(K(K + E) log K)
+%    稀疏图 E=Θ(K): O(K² log K)  ← 原版 O(K³)
+%
+%  输出:
+%    rt_path{i,j}  完整路径(预构建, 查询O(1))
+%    rt_bw(i,j)    瓶颈带宽
+%    rt_hops(i,j)  跳数
+%    rt_score(i,j) 综合评分
+% ═════════════════════════════════════════════════════════
+function [rt_path, rt_bw, rt_hops, rt_score] = build_routing_heap(G, K, hop_penalty)
+    rt_path  = cell(K,K);
+    rt_bw    = zeros(K,K);
+    rt_hops  = zeros(K,K);
+    rt_score = -inf(K,K);
+
+    for src = 1:K
+        % ── 状态初始化 ──
+        score   = -inf(1,K);   btn    = zeros(1,K);
+        hops    = zeros(1,K);  parent = zeros(1,K);
+        visited = false(1,K);
+        score(src) = inf;  btn(src) = inf;
+
+        % ── 建堆 ──
+        heap = zeros(K,2);  heap_sz = 0;  heap_pos = zeros(1,K);
+        [heap, heap_sz, heap_pos] = heap_push(heap, heap_sz, heap_pos, src, inf);
+
+        % ── 主循环 ──
+        while heap_sz > 0
+            [u, ~, heap, heap_sz, heap_pos] = heap_pop(heap, heap_sz, heap_pos);
+            if visited(u), continue; end
+            visited(u) = true;
+
+            neighbors = G.adj{u};                % 邻接表: [邻居, 带宽]
+            for ni = 1:size(neighbors,1)
+                v = neighbors(ni,1);  bw_uv = neighbors(ni,2);
+                if visited(v), continue; end
+
+                new_btn   = min(btn(u), bw_uv);           % 瓶颈
+                new_hops  = hops(u) + 1;                   % 跳数
+                new_score = new_btn - hop_penalty*new_hops; % 评分
+
+                if new_score > score(v)
+                    score(v)=new_score; btn(v)=new_btn;
+                    hops(v)=new_hops;   parent(v)=u;
+                    if heap_pos(v) > 0
+                        [heap, heap_pos] = heap_update(heap, heap_pos, v, new_score);
+                    else
+                        [heap, heap_sz, heap_pos] = heap_push(heap, heap_sz, heap_pos, v, new_score);
+                    end
+                end
+            end
+        end
+
+        % ── [G3] 路径回溯(预构建完整路径, 后续查询O(1)) ──
+        for dst = 1:K
+            if dst == src
+                rt_path{src,dst}=src; rt_bw(src,dst)=inf;
+                rt_hops(src,dst)=0;   rt_score(src,dst)=inf;
+                continue;
+            end
+            if parent(dst)==0, continue; end
+            path = dst;  node = dst;
+            while node ~= src
+                node = parent(node);
+                path = [node, path]; %#ok<AGROW>
+            end
+            rt_path{src,dst}  = path;
+            rt_bw(src,dst)    = btn(dst);
+            rt_hops(src,dst)  = hops(dst);
+            rt_score(src,dst) = score(dst);
+        end
+    end
+end
+
+% ═════════════════════════════════════════════════════════
+% 二叉最大堆操作集 — 各操作 O(log K)
+% ═════════════════════════════════════════════════════════
+
+function [heap, sz, hpos] = heap_push(heap, sz, hpos, node, val)
+    sz = sz+1;  heap(sz,:) = [node, val];  hpos(node) = sz;
+    [heap, hpos] = heap_sift_up(heap, hpos, sz);
+end
+
+function [node, val, heap, sz, hpos] = heap_pop(heap, sz, hpos)
+    node = heap(1,1);  val = heap(1,2);  hpos(node) = 0;
+    if sz > 1, heap(1,:) = heap(sz,:); hpos(heap(1,1)) = 1; end
+    sz = sz-1;
+    if sz > 0, [heap, hpos] = heap_sift_down(heap, hpos, 1, sz); end
+end
+
+function [heap, hpos] = heap_update(heap, hpos, node, new_val)
+    idx = hpos(node);  heap(idx,2) = new_val;
+    [heap, hpos] = heap_sift_up(heap, hpos, idx);
+end
+
+function [heap, hpos] = heap_sift_up(heap, hpos, idx)
+    while idx > 1
+        pidx = floor(idx/2);
+        if heap(idx,2) > heap(pidx,2)
+            tmp = heap(idx,:); heap(idx,:) = heap(pidx,:); heap(pidx,:) = tmp;
+            hpos(heap(idx,1)) = idx;  hpos(heap(pidx,1)) = pidx;
+            idx = pidx;
+        else, break; end
+    end
+end
+
+function [heap, hpos] = heap_sift_down(heap, hpos, idx, sz)
+    while true
+        best = idx;  left = 2*idx;  right = 2*idx+1;
+        if left<=sz  && heap(left,2) >heap(best,2), best=left;  end
+        if right<=sz && heap(right,2)>heap(best,2), best=right; end
+        if best==idx, break; end
+        tmp = heap(idx,:); heap(idx,:) = heap(best,:); heap(best,:) = tmp;
+        hpos(heap(idx,1)) = idx;  hpos(heap(best,1)) = best;
+        idx = best;
+    end
+end
+
+% ═════════════════════════════════════════════════════════
+% [G3] path_cap_edge — 路径容量(边集版)
+% 复杂度: O(H × d̄),  H=跳数, d̄=平均度
+% ═════════════════════════════════════════════════════════
+function cap = path_cap_edge(path, G, lk_used, tau, frame_Mb)
+    cap = inf;
+    for h = 1:length(path)-1
+        u = path(h);  v = path(h+1);
+        bw_uv = get_edge_bw(G.adj, u, v);     % 原始带宽
+        key = edge_key(u,v);                   % 规范化键
+        used = 0;
+        if lk_used.isKey(key), used = lk_used(key); end
+        avail = max(0, bw_uv - used);          % 剩余可用
+        cap = min(cap, floor(tau*avail/frame_Mb));
+    end
+    cap = max(0, cap);
+end
+
+% ═════════════════════════════════════════════════════════
+% [G4] use_link_sparse — 链路占用更新(稀疏Map版)
+% 复杂度: O(H), 空间 O(E_used)
+% ═════════════════════════════════════════════════════════
+function lk_used = use_link_sparse(path, n, frame_Mb, tau, lk_used)
+    usage = n * frame_Mb / tau;
+    for h = 1:length(path)-1
+        key = edge_key(path(h), path(h+1));
+        if lk_used.isKey(key), lk_used(key) = lk_used(key) + usage;
+        else,                  lk_used(key) = usage; end
+    end
+end
+
+% ── 辅助: 边的规范化键(u<v) ──
+function key = edge_key(u, v)
+    if u > v, tmp=u; u=v; v=tmp; end
+    key = u*10000 + v;
+end
+
+% ── 辅助: 从邻接表查找边带宽, O(deg(u)) ──
+function bw = get_edge_bw(adj, u, v)
+    nb = adj{u};
+    idx = find(nb(:,1)==v, 1);
+    if ~isempty(idx), bw = nb(idx,2); else, bw = 0; end
+end
+
+% ═════════════════════════════════════════════════════════
+% run_algo_v4 — 主仿真函数
+%
+% 每时隙执行顺序:
+%   (0) 帧采集 → buf{k}
+%   (1) EFT均衡 → D2D卸载(协同) 或 直接入队(非协同)
+%   (2) GPU处理 → Q_G → Q_J
+%   (3) D2S回传 → Q_J → 服务器
+%
+% 每时隙瓶颈: [G2] 全源路由 O(K(K+E)logK)
+% ═════════════════════════════════════════════════════════
+function [res, log_out, eft_log, slot_detail] = run_algo_v4( ...
+        frames_per_slot, n_cap, K, tau, t_k, ...
+        pre_graph, e_D2S, frame_Mb, result_Mb, W7, cooperative)
+
+    MAX_SLOTS = numel(pre_graph);
+    log_data  = zeros(MAX_SLOTS, K, 6);   % 列: 生成/计算/卸出/回传/QG/QJ
+    eft_log   = zeros(MAX_SLOTS, K);
+
+    slot_detail = repmat(struct('transfers',zeros(0,3),'paths',{{}},...
+        'scores',[],'qg_pre',zeros(K,1),'eft_pre',zeros(K,1),...
+        'graph',struct()), MAX_SLOTS, 1);
+
+    Q_G = cell(K,1); Q_J = cell(K,1);
+    for k=1:K, Q_G{k}=zeros(0,2,'int32'); Q_J{k}=zeros(0,2,'int32'); end
+
+    server_count = 0;  frame_seq = int32(0);
+    capture_done = false;  t_slot = 0;
+
+    while true
+        t_slot = t_slot + 1;
+        if t_slot > MAX_SLOTS, warning('达到上限'); break; end
+
+        G = pre_graph{t_slot};                            % 本时隙边集图
+
+        % ── 路由 [G2] ──
+        if cooperative
+            [rt_path, rt_bw, ~, rt_score] = build_routing_heap(G, K, W7.hop_penalty);
+        end
+
+        % ── (0) 帧采集 ──
+        buf = cell(K,1);
+        for k=1:K, buf{k}=zeros(0,2,'int32'); end
+        if t_slot <= n_cap
+            for k = 1:K
+                nf = frames_per_slot(k, t_slot);
+                seqs = (frame_seq+1:frame_seq+int32(nf))';
+                buf{k} = int32([repmat(k,nf,1), seqs]);
+                frame_seq = frame_seq + int32(nf);
+                log_data(t_slot,k,1) = nf;
+            end
+        else
+            capture_done = true;
+        end
+
+        % ── (1) EFT均衡 ──
+        off_cnt = zeros(1,K);
+        lk_used = containers.Map('KeyType','double','ValueType','double');  % [G4]
+        slot_detail(t_slot).qg_pre  = cellfun(@(q)size(q,1),Q_G)';
+        slot_detail(t_slot).eft_pre = arrayfun(@(k)size(Q_G{k},1)*t_k(k),1:K)';
+        slot_detail(t_slot).graph   = G;
+        transfers_this = zeros(0,3);  paths_this = {};  scores_this = [];
+
+        if cooperative
+            eft = arrayfun(@(k)size(Q_G{k},1)*t_k(k), 1:K);
+
+            if ~capture_done
+                % ── 采集阶段: EFT感知预分配 ──
+                for k = 1:K
+                    if isempty(buf{k}), continue; end
+                    best_j = 0; best_eft_j = inf;
+                    for j = 1:K
+                        if j==k || rt_bw(k,j)<W7.BW_min, continue; end
+                        if eft(j)<best_eft_j, best_eft_j=eft(j); best_j=j; end
+                    end
+                    if best_j>0 && eft(k)>best_eft_j+t_k(k)
+                        n_bal = floor((eft(k)-best_eft_j)/(t_k(k)+t_k(best_j)));
+                        path  = rt_path{k, best_j};           % [G3] O(1)查询
+                        if ~isempty(path)
+                            n_bw   = path_cap_edge(path, G, lk_used, tau, frame_Mb);
+                            n_send = min([n_bal, n_bw, size(buf{k},1)]);
+                            if n_send > 0
+                                Q_G{best_j} = [Q_G{best_j}; buf{k}(1:n_send,:)];
+                                buf{k}(1:n_send,:) = [];
+                                lk_used = use_link_sparse(path, n_send, frame_Mb, tau, lk_used);
+                                off_cnt(k) = off_cnt(k)+n_send;
+                                eft(k)=eft(k)-n_send*t_k(k);
+                                eft(best_j)=eft(best_j)+n_send*t_k(best_j);
+                                transfers_this(end+1,:)=[k,best_j,n_send]; %#ok
+                                paths_this{end+1}=path; scores_this(end+1)=rt_score(k,best_j); %#ok
+                            end
+                        end
+                    end
+                    Q_G{k}=[Q_G{k};buf{k}]; buf{k}=zeros(0,2,'int32');
+                end
+            else
+                % ── 排空阶段: 最慢-最快配对工作窃取 ──
+                eft = arrayfun(@(k)size(Q_G{k},1)*t_k(k), 1:K);
+                [~,iH]=sort(eft,'descend'); [~,iL]=sort(eft,'ascend');
+                for ii = 1:floor(K/2)
+                    kH=iH(ii); kL=iL(ii);
+                    if kH==kL, continue; end
+                    if eft(kH)<=eft(kL)+t_k(kH), continue; end
+                    if rt_bw(kH,kL)<W7.BW_min, continue; end
+                    path = rt_path{kH, kL};
+                    if isempty(path), continue; end
+                    n_bw  = path_cap_edge(path, G, lk_used, tau, frame_Mb);
+                    n_bal = floor((eft(kH)-eft(kL))/(t_k(kH)+t_k(kL)));
+                    n_pull = min([n_bw, n_bal, size(Q_G{kH},1)]);
+                    if n_pull > 0
+                        Q_G{kL}=[Q_G{kL};Q_G{kH}(1:n_pull,:)];
+                        Q_G{kH}(1:n_pull,:)=[];
+                        lk_used = use_link_sparse(path, n_pull, frame_Mb, tau, lk_used);
+                        off_cnt(kH)=off_cnt(kH)+n_pull;
+                        eft(kH)=eft(kH)-n_pull*t_k(kH);
+                        eft(kL)=eft(kL)+n_pull*t_k(kL);
+                        transfers_this(end+1,:)=[kH,kL,n_pull]; %#ok
+                        paths_this{end+1}=path; scores_this(end+1)=rt_score(kH,kL); %#ok
+                    end
+                end
+            end
+        else
+            for k=1:K, Q_G{k}=[Q_G{k};buf{k}]; end
+        end
+        slot_detail(t_slot).transfers=transfers_this;
+        slot_detail(t_slot).paths=paths_this;
+        slot_detail(t_slot).scores=scores_this;
+
+        % ── (2) GPU处理: 每机最多 floor(tau/t_k(k)) 帧 ──
+        for k = 1:K
+            n_comp = min(floor(tau/t_k(k)), size(Q_G{k},1));
+            if n_comp>0
+                Q_J{k}=[Q_J{k};Q_G{k}(1:n_comp,:)]; Q_G{k}(1:n_comp,:)=[];
+            end
+            log_data(t_slot,k,2) = n_comp;
+        end
+
+        % ── (3) D2S回传: 每机最多 floor(tau*e_D2S(k)/result_Mb) 帧 ──
+        for k = 1:K
+            n_ret = min(floor(tau*e_D2S(k)/result_Mb), size(Q_J{k},1));
+            if n_ret>0, Q_J{k}(1:n_ret,:)=[]; server_count=server_count+n_ret; end
+            log_data(t_slot,k,3) = off_cnt(k);
+            log_data(t_slot,k,4) = n_ret;
+            log_data(t_slot,k,5) = size(Q_G{k},1);
+            log_data(t_slot,k,6) = size(Q_J{k},1);
+            eft_log(t_slot,k)    = size(Q_G{k},1)*t_k(k);
+        end
+
+        % ── 终止: 采集结束且全部队列为空 ──
+        if capture_done
+            done = true;
+            for k=1:K
+                if size(Q_G{k},1)>0||size(Q_J{k},1)>0, done=false; break; end
+            end
+            if done, break; end
+        end
+    end
+
+    T_total = t_slot;
+    log_out = log_data(1:T_total,:,:);
+    eft_log = eft_log(1:T_total,:);
+    slot_detail = slot_detail(1:T_total);
+    res.T_total = T_total;  res.server_count = server_count;
+    res.total_loc = sum(sum(log_data(1:T_total,:,2)));
+    res.total_off = sum(sum(log_data(1:T_total,:,3)));
+    res.total_ret = sum(sum(log_data(1:T_total,:,4)));
+end
+
+
+% #########################################################
+%  可视化函数
+% #########################################################
+
+% ═════════════════════════════════════════════════════════
+% draw_results — 主对比仪表板 (图1: 2×3) + 轨迹拓扑 (图2: 1×2)
+%
+% 与 v3.2 图表内容完全一致, 差异:
+%   · 热力图从边集重建矩阵: graph_to_matrix(G,K)
+%   · 链路不再从矩阵读取
+% ═════════════════════════════════════════════════════════
+function draw_results(logA, logB, resA, resB, n_cap, T_capture, K, tau, ...
+        fps_seq, total_frames, t_k, z_mode, eft_logA, eft_logB, ...
+        pre_graph, pre_pos, MOB, W7, delay_pct, saved_s)
+
+    bg=[.10 .11 .15]; axbg=[.16 .18 .24]; fg=[.92 .94 .97]; gc=[.27 .29 .37];
+    cA=[.28 .72 .97]; cB=[.99 .55 .22];
+    bp=[.28 .72 .97;.25 .87 .67;.95 .38 .45;.78 .50 .97;
+        .99 .82 .25;.30 .85 .85;.99 .55 .22;.85 .65 .45];
+    if K<=8, pal=bp(1:K,:); else, pal=[bp;hsv(K-8)]; end
+
+    TA=resA.T_total; TB=resB.T_total;
+    txA=(1:TA)'*tau; txB=(1:TB)'*tau; t_max=max(TA,TB)*tau;
+    cumA=cumsum(sum(logA(:,:,4),2)); cumB=cumsum(sum(logB(:,:,4),2));
+    qgA=sum(logA(:,:,5),2); qgB=sum(logB(:,:,5),2);
+
+    %── 图1: 主对比仪表板 ──
+    figure('Name','主对比仪表板','Position',[20 60 1500 820],'Color',bg);
+
+    ax1=subplot(2,3,[1,2]); hold on;
+    tc=min(TA,TB);
+    fill([txA(1:tc);flipud(txA(1:tc))],[cumA(1:tc);flipud(cumB(1:tc))],cA,'FaceAlpha',.10,'EdgeColor','none');
+    plot(txA,cumA,'-','Color',cA,'LineWidth',2.5,'DisplayName','算法A 协同');
+    plot(txB,cumB,'-','Color',cB,'LineWidth',2.5,'DisplayName','算法B 非协同');
+    yline(total_frames,':','Color',[.6 .6 .65],'LineWidth',1,'Label',sprintf('总帧=%d',total_frames),'LabelHorizontalAlignment','left','LabelVerticalAlignment','top');
+    xline(T_capture,':','Color',[.6 .6 .65],'LineWidth',1,'Label','采集结束','LabelHorizontalAlignment','right','LabelVerticalAlignment','bottom');
+    xline(TA*tau,'--','Color',cA,'LineWidth',1.3,'Label',sprintf('A完成%ds',TA*tau),'LabelHorizontalAlignment','left','LabelVerticalAlignment','bottom');
+    xline(TB*tau,'--','Color',cB,'LineWidth',1.3,'Label',sprintf('B完成%ds',TB*tau),'LabelHorizontalAlignment','left','LabelVerticalAlignment','bottom');
+    sa(ax1,axbg,fg,gc); xlim([0 t_max]);
+    xlabel('时间(s)','Color',fg); ylabel('累计回传帧数','Color',fg);
+    title('【核心指标】服务器累计收到帧数','Color',fg,'FontWeight','bold','FontSize',12);
+    lg1=legend('Location','southeast','TextColor',fg,'FontSize',9); lg1.Color=axbg; lg1.EdgeColor=gc;
+
+    ax2=subplot(2,3,3); hold on;
+    bh=bar([1,2],[TA*tau,TB*tau],0.55,'FaceColor','flat','EdgeColor','none'); bh.CData=[cA;cB];
+    text(1,TA*tau*1.04,sprintf('%ds',TA*tau),'HorizontalAlignment','center','Color',fg,'FontWeight','bold','FontSize',13);
+    text(2,TB*tau*1.04,sprintf('%ds',TB*tau),'HorizontalAlignment','center','Color',fg,'FontWeight','bold','FontSize',13);
+    plot([.65 .65],[TA*tau TB*tau],'-','Color',pal(2,:),'LineWidth',2.5);
+    plot([.58 .72],[TA*tau TA*tau],'-','Color',pal(2,:),'LineWidth',1.5);
+    plot([.58 .72],[TB*tau TB*tau],'-','Color',pal(2,:),'LineWidth',1.5);
+    text(0.40,(TA+TB)/2*tau,sprintf('时延降低\n%.1f%%\n(节省%ds)',delay_pct,saved_s),'HorizontalAlignment','center','Color',pal(2,:),'FontSize',10,'FontWeight','bold');
+    sa(ax2,axbg,fg,gc);
+    set(ax2,'XTick',[1,2],'XTickLabel',{'算法A\newline协同','算法B\newline非协同'});
+    ylabel('完成时间(s)','Color',fg); ylim([0 TB*tau*1.25]); title('任务完成时间','Color',fg,'FontWeight','bold');
+
+    ax3=subplot(2,3,4); hold on;
+    plot(txA,qgA,'-','Color',cA,'LineWidth',1.8,'DisplayName','A-协同');
+    plot(txB,qgB,'-','Color',cB,'LineWidth',1.8,'DisplayName','B-非协同');
+    xline(T_capture,':','Color',[.6 .6 .65],'LineWidth',1);
+    sa(ax3,axbg,fg,gc); xlim([0 t_max]);
+    xlabel('时间(s)','Color',fg); ylabel('全群|Q_G|(帧)','Color',fg);
+    title('GPU待处理队列积压','Color',fg,'FontWeight','bold');
+    lg3=legend('Location','northeast','TextColor',fg,'FontSize',8); lg3.Color=axbg; lg3.EdgeColor=gc;
+
+    ax4=subplot(2,3,5); hold on;
+    for k=1:K, plot(txA,eft_logA(:,k),'-','Color',pal(k,:),'LineWidth',1.5,'DisplayName',sprintf('A-UAV%d(m%d)',k,z_mode(k))); end
+    for k=1:K, plot(txB,eft_logB(:,k),'--','Color',pal(k,:),'LineWidth',0.8); end
+    xline(T_capture,':','Color',[.6 .6 .65],'LineWidth',1,'Label','采集结束','LabelHorizontalAlignment','right','LabelVerticalAlignment','bottom');
+    sa(ax4,axbg,fg,gc); xlim([0 t_max]);
+    xlabel('时间(s)','Color',fg); ylabel('EFT(s)','Color',fg);
+    title('各UAV预计完成时间EFT（实线=协同，虚线=非协同）','Color',fg,'FontWeight','bold');
+    lg4=legend('Location','northeast','TextColor',fg,'FontSize',7,'NumColumns',2); lg4.Color=axbg; lg4.EdgeColor=gc;
+
+    ax5=subplot(2,3,6); hold on;
+    drA=zeros(1,K); drB=zeros(1,K); finA=zeros(1,K); finB=zeros(1,K);
+    for k=1:K
+        rA=find(logA(:,k,4)>0,1,'last'); rB=find(logB(:,k,4)>0,1,'last');
+        if ~isempty(rA), drA(k)=max(0,rA-n_cap)*tau; finA(k)=rA*tau; end
+        if ~isempty(rB), drB(k)=max(0,rB-n_cap)*tau; finB(k)=rB*tau; end
+    end
+    bA5=bar((1:K)-.22,drA,.38,'FaceColor',cA,'EdgeColor','none');
+    bB5=bar((1:K)+.22,drB,.38,'FaceColor',cB,'EdgeColor','none');
+    cv_A=std(finA(finA>0))/mean(finA(finA>0))*100;
+    cv_B=std(finB(finB>0))/mean(finB(finB>0))*100;
+    text(1,max([drA drB])*1.08,sprintf('A: σ/μ=%.1f%%',cv_A),'Color',cA,'FontSize',9,'FontWeight','bold');
+    text(1,max([drA drB])*.96,sprintf('B: σ/μ=%.1f%%',cv_B),'Color',cB,'FontSize',9,'FontWeight','bold');
+    sa(ax5,axbg,fg,gc);
+    set(ax5,'XTick',1:K,'XTickLabel',arrayfun(@(x)sprintf('U%d\nm%d',x,z_mode(x)),1:K,'UniformOutput',false));
+    ylabel('排空耗时(s)','Color',fg); title('各UAV排空时间（σ/μ越小越均衡）','Color',fg,'FontWeight','bold');
+    legend([bA5,bB5],{'A-协同','B-非协同'},'Location','northwest','TextColor',fg,'FontSize',8,'Color',axbg,'EdgeColor',gc);
+    sgtitle(sprintf('无人机群协同 vs 非协同（K=%d，τ=%ds，WiFi-7多跳EFT调度）',K,tau),'Color',fg,'FontSize',12,'FontWeight','bold');
+
+    %── 图2: UAV轨迹 & 网络拓扑 ──
+    figure('Name','UAV轨迹 & D2D网络','Position',[40 40 1200 560],'Color',bg);
+
+    ax6=subplot(1,2,1); hold on;
+    T_show=min(size(pre_pos,1), max(resA.T_total,resB.T_total));
+    for k=1:K
+        traj=squeeze(pre_pos(1:T_show,k,:)); n_t=size(traj,1);
+        for seg=1:n_t-1
+            alpha=.2+.8*seg/n_t; c_seg=pal(k,:)*alpha+axbg*(1-alpha);
+            plot(traj(seg:seg+1,1),traj(seg:seg+1,2),'-','Color',c_seg,'LineWidth',1.5);
+        end
+        plot(traj(1,1),traj(1,2),'o','Color',pal(k,:),'MarkerSize',8,'MarkerFaceColor',pal(k,:),'LineWidth',1.5);
+        plot(traj(end,1),traj(end,2),'p','Color',pal(k,:),'MarkerSize',10,'MarkerFaceColor',pal(k,:));
+        text(traj(1,1)+8,traj(1,2)+8,sprintf('U%d',k),'Color',pal(k,:),'FontSize',8,'FontWeight','bold');
+    end
+    sa(ax6,axbg,fg,gc); xlim([0 MOB.area]); ylim([0 MOB.area]);
+    xlabel('x (m)','Color',fg); ylabel('y (m)','Color',fg);
+    title(sprintf('UAV轨迹（○=起点 ☆=终点，v≤%.0fm/s）',MOB.v_max),'Color',fg,'FontWeight','bold');
+
+    ax7=subplot(1,2,2);
+    bw_last = graph_to_matrix(pre_graph{T_show}, K);    % ← [G1] 边集→矩阵
+    imagesc(bw_last); colormap(ax7,'turbo'); caxis([0 W7.BW_max]);
+    cb=colorbar; cb.Color=fg; cb.Label.String='带宽(Mbps)'; cb.Label.Color=fg;
+    set(ax7,'XTick',1:K,'YTick',1:K,...
+        'XTickLabel',arrayfun(@(x)sprintf('U%d',x),1:K,'UniformOutput',false),...
+        'YTickLabel',arrayfun(@(x)sprintf('U%d',x),1:K,'UniformOutput',false),...
+        'Color',axbg,'XColor',fg,'YColor',fg,'FontSize',9,'Box','on');
+    for i=1:K, for j=1:K
+        if bw_last(i,j)>0, text(j,i,sprintf('%.0f',bw_last(i,j)),'HorizontalAlignment','center','Color','w','FontSize',7,'FontWeight','bold');
+        else, text(j,i,'✗','HorizontalAlignment','center','Color',[.5 .5 .5],'FontSize',8); end
+    end, end
+    title(sprintf('最终时刻 D2D 带宽矩阵(Mbps)  有效距离≈%.0fm',W7.d_eff),'Color',fg,'FontWeight','bold');
+    sgtitle('UAV机动性轨迹 & WiFi-7 D2D网络（ASUS RT-BE58 Go）','Color',fg,'FontSize',12,'FontWeight','bold');
+end
+
+function sa(ax,axbg,fg,gc)
+    ax.Color=axbg; ax.XColor=fg; ax.YColor=fg;
+    ax.GridColor=gc; ax.FontSize=10; ax.Box='on'; grid(ax,'on');
+end
+
+% ═════════════════════════════════════════════════════════
+% draw_slot_figures — 逐时隙可视化 (算法A-协同)
+%
+% 每时隙一张 figure (1×2):
+%   左: UAV地图 + WiFi-7链路(颜色粗细) + 卸载路径(quiver箭头)
+%   右: 队列柱状图 (Q_G/Q_J/EFT/操作摘要)
+%
+% 与 v3.2 差异:
+%   · 链路绘制遍历 G.E 边集 O(E), 替代 K×K 双循环 O(K²)
+% ═════════════════════════════════════════════════════════
+function draw_slot_figures(sd, log_data, pre_pos, pre_graph, n_cap, K, tau, ...
+        t_k, z_mode, frame_Mb, MOB, W7)
+
+    BG=[.10 .11 .15]; AXBG=[.16 .18 .24]; FG=[.92 .94 .97]; GC=[.27 .29 .37];
+    BASE=[.28 .72 .97;.20 .84 .60;.95 .35 .40;.78 .50 .97;.99 .78 .18;
+          .22 .82 .82;.99 .50 .20;.88 .65 .40;.55 .85 .35;.95 .55 .80];
+    if K<=size(BASE,1), PAL=BASE(1:K,:); else, PAL=[BASE;hsv(K-size(BASE,1))]; end
+    TR_PAL=[.99 .72 .08;.20 .95 .50;.99 .38 .38;.80 .38 .99;
+            .20 .90 .99;.99 .52 .18;.45 .99 .45;.99 .48 .78];
+    NODE_R=22; ARROW_HEAD_LEN=18; T_total=numel(sd);
+%% ═══════════════════════════════════════════════════════════
+%  §10  逐时隙分析视频 + Figure
+%% ═══════════════════════════════════════════════════════════
+    fprintf('生成逐时隙视频...\n');
+    vid = VideoWriter('slot_analysis.avi','Motion JPEG AVI');
+    vid.FrameRate = 0.5;  % 2s/帧
+    vid.Quality   = 95;
+    open(vid);
+
+% 
+    for t = 1:T_total
+        pos = squeeze(pre_pos(t,:,:));
+        G   = pre_graph{t};                     % ← 边集图
+        trs = sd(t).transfers;  n_tr = size(trs,1);
+        phase = '采集阶段'; if t>n_cap, phase='排空阶段'; end
+
+        qg_v=double(sd(t).qg_pre(:))'; eft_v=double(sd(t).eft_pre(:))';
+        qj_v=zeros(1,K); loc_v=zeros(1,K); ret_v=zeros(1,K);
+        if t<=size(log_data,1)
+            qj_v=double(squeeze(log_data(t,:,6))');
+            loc_v=double(squeeze(log_data(t,:,2))');
+            ret_v=double(squeeze(log_data(t,:,4))');
+        end
+        off_v=zeros(1,K);
+        for k=1:K, if n_tr>0, off_v(k)=sum(trs(trs(:,1)==k,3)); end, end
+
+        fig_s = figure('Name',sprintf('t=%d (%ds) %s',t,t*tau,phase),'Position',[30 30 1800 850],'Color',BG);
+
+        %── 左子图: UAV地图 ──
+        ax1=subplot(1,2,1); hold(ax1,'on');
+        set(ax1,'Color',AXBG,'XColor',FG,'YColor',FG,'GridColor',GC,...
+            'FontSize',8,'Box','on','XLim',[-50 MOB.area+50],'YLim',[-50 MOB.area+50]);
+        axis(ax1,'equal'); grid(ax1,'on');
+
+        % A1. WiFi-7链路: 遍历边集 G.E（O(E) 替代 O(K²)）
+        for ei = 1:G.n_edges
+            i=G.E(ei,1); j=G.E(ei,2); bij=G.E(ei,3);
+            r=bij/W7.BW_max;
+            lc=min(1,max(0,[.55-.30*r, .45+.42*r, .48+.44*r]));
+            lw=0.5+3.0*r;
+            line(ax1,[pos(i,1) pos(j,1)],[pos(i,2) pos(j,2)],'Color',lc,'LineWidth',lw);
+            mx=(pos(i,1)+pos(j,1))/2; my=(pos(i,2)+pos(j,2))/2;
+            text(ax1,mx,my,sprintf('%.0f',bij),'Color',lc*.88,'FontSize',5.8,...
+                'HorizontalAlignment','center','BackgroundColor',AXBG,'Margin',1.0);
+        end
+
+        % A2. 卸载路径箭头
+        for ti = 1:n_tr
+            oc=TR_PAL(mod(ti-1,size(TR_PAL,1))+1,:);
+            if ti<=numel(sd(t).paths)&&~isempty(sd(t).paths{ti}), pth=sd(t).paths{ti};
+            else, pth=[trs(ti,1),trs(ti,2)]; end
+            n_fr=trs(ti,3); sc=0;
+            if ti<=numel(sd(t).scores), sc=sd(t).scores(ti); end
+            hops=length(pth)-1; side=2*mod(ti,2)-1; PERP=14*side;
+
+            for h=1:hops
+                pu=pth(h); pv=pth(h+1);
+                p0=pos(pu,:); p1=pos(pv,:); dv=p1-p0; dln=norm(dv);
+                if dln<1e-6, continue; end
+                uv=dv/dln; np=[-uv(2),uv(1)]*PERP;
+                sx=p0(1)+uv(1)*NODE_R+np(1); sy=p0(2)+uv(2)*NODE_R+np(2);
+                ex=p1(1)-uv(1)*NODE_R+np(1); ey=p1(2)-uv(2)*NODE_R+np(2);
+                dx=ex-sx; dy=ey-sy; seg_len=norm([dx,dy]);
+                if seg_len<5, continue; end
+                mhs=min(.50,ARROW_HEAD_LEN/seg_len);
+                quiver(ax1,sx,sy,dx,dy,0,'Color',oc,'LineWidth',2.2,'MaxHeadSize',mhs,'AutoScale','off');
+            end
+            if length(pth)>=2
+                mid=ceil(length(pth)/2);
+                pm0=pos(pth(mid),:); pm1=pos(pth(min(mid+1,end)),:); pm=(pm0+pm1)/2;
+                dv2=pm1-pm0; dln2=norm(dv2)+1e-9; uv2=dv2/dln2;
+                np2=[-uv2(2),uv2(1)]*(PERP+sign(PERP)*38);
+                lx=pm(1)+np2(1); ly=pm(2)+np2(2);
+                pth_str=strjoin(arrayfun(@(n)sprintf('U%d',n),pth,'UniformOutput',false),'→');
+                text(ax1,lx,ly,sprintf('%s\n%d帧 %d跳 sc=%.0f',pth_str,n_fr,hops,sc),...
+                    'Color',oc,'FontSize',6.2,'FontWeight','bold','HorizontalAlignment','center',...
+                    'BackgroundColor',[.08 .09 .14],'Margin',2.0);
+            end
+        end
+
+        % A3. UAV节点
+        max_eft=max(eft_v)+1e-6;
+        for k=1:K
+            eft_k=eft_v(k); inten=.38+.62*eft_k/max_eft;
+            nc=min(1,max(0,PAL(k,:)*inten));
+            plot(ax1,pos(k,1),pos(k,2),'o','MarkerSize',14,'MarkerFaceColor',nc,'MarkerEdgeColor',PAL(k,:),'LineWidth',2.0);
+            text(ax1,pos(k,1),pos(k,2),sprintf('U%d',k),'Color',FG,'FontSize',7.5,'FontWeight','bold','HorizontalAlignment','center','VerticalAlignment','middle');
+            text(ax1,pos(k,1),pos(k,2)+28,sprintf('QG=%d',qg_v(k)),'Color',PAL(k,:),'FontSize',6.2,'HorizontalAlignment','center','VerticalAlignment','bottom');
+            text(ax1,pos(k,1),pos(k,2)+44,sprintf('EFT=%.0fs',eft_k),'Color',PAL(k,:)*.82,'FontSize',5.8,'HorizontalAlignment','center','VerticalAlignment','bottom');
+            if off_v(k)>0
+                text(ax1,pos(k,1),pos(k,2)-28,sprintf('↑卸%d帧',off_v(k)),'Color',[.99 .78 .16],'FontSize',6.5,'FontWeight','bold','HorizontalAlignment','center','VerticalAlignment','top');
+            end
+        end
+        title(ax1,sprintf('t=%d (%ds)  %s | WiFi-7 全链路带宽 & 卸载路径',t,t*tau,phase),'Color',FG,'FontWeight','bold','FontSize',9);
+        xlabel(ax1,'x (m)','Color',FG,'FontSize',8); ylabel(ax1,'y (m)','Color',FG,'FontSize',8);
+        text(ax1,-42,-42,['链路: 颜色/粗细→带宽(' sprintf('0~%.0f',W7.BW_max) 'Mbps)  彩箭头→D2D卸载路径  节点亮度→EFT高低'],'Color',[.52 .55 .62],'FontSize',5.8);
+
+        %── 右子图: 队列柱状图 ──
+        ax2=subplot(1,2,2); hold(ax2,'on');
+        set(ax2,'Color',AXBG,'XColor',FG,'YColor',FG,'GridColor',GC,'FontSize',8,'Box','on'); grid(ax2,'on');
+        y_max=max([qg_v,qj_v',10])*1.40; W_G=.44; W_J=.20;
+
+        for k=1:K
+            xg=[k-W_G/2,k+W_G/2,k+W_G/2,k-W_G/2]; yg=[0,0,qg_v(k),qg_v(k)];
+            fill(ax2,xg,yg,PAL(k,:)*.60,'EdgeColor',PAL(k,:)*.80,'LineWidth',.6,'HandleVisibility','off');
+            if qj_v(k)>0
+                xj=[k-W_J/2,k+W_J/2,k+W_J/2,k-W_J/2]; yj=[0,0,qj_v(k),qj_v(k)];
+                fill(ax2,xj,yj,PAL(k,:),'EdgeColor',min(1,PAL(k,:)*1.1),'LineWidth',.8,'HandleVisibility','off');
+            end
+            top_y=max(qg_v(k),qj_v(k));
+            text(ax2,k,top_y+y_max*.025,sprintf('EFT\n%.0fs',eft_v(k)),'Color',PAL(k,:),'FontSize',6.8,'HorizontalAlignment','center','VerticalAlignment','bottom');
+            if qg_v(k)>y_max*.09, text(ax2,k,qg_v(k)*.50,sprintf('%d',qg_v(k)),'Color',FG,'FontSize',7.5,'FontWeight','bold','HorizontalAlignment','center','VerticalAlignment','middle'); end
+            if qj_v(k)>y_max*.06, text(ax2,k,qj_v(k)*.50,sprintf('%d',qj_v(k)),'Color',AXBG,'FontSize',6.5,'FontWeight','bold','HorizontalAlignment','center','VerticalAlignment','middle'); end
+            parts={};
+            if loc_v(k)>0, parts{end+1}=sprintf('+算%d',loc_v(k)); end %#ok
+            if off_v(k)>0, parts{end+1}=sprintf('↑卸%d',off_v(k)); end %#ok
+            if ret_v(k)>0, parts{end+1}=sprintf('↓传%d',ret_v(k)); end %#ok
+            if ~isempty(parts), text(ax2,k,-y_max*.03,strjoin(parts,'\n'),'Color',[.60 .90 .55],'FontSize',5.8,'HorizontalAlignment','center','VerticalAlignment','top'); end
+        end
+        set(ax2,'XTick',1:K,'XTickLabel',arrayfun(@(k)sprintf('U%d',k),1:K,'UniformOutput',false));
+        for k=1:K, text(ax2,k,-y_max*.085,sprintf('m%d / %.3fs',z_mode(k),t_k(k)),'Color',[.65 .68 .75],'FontSize',6.0,'HorizontalAlignment','center','VerticalAlignment','top'); end
+        xlim(ax2,[.5,K+.5]); ylim(ax2,[-y_max*.12,y_max]);
+        ylabel(ax2,'队列长度（帧）','Color',FG,'FontSize',8);
+        title(ax2,sprintf('t=%d (%ds)  各 UAV 队列状态',t,t*tau),'Color',FG,'FontWeight','bold','FontSize',9);
+        patch(ax2,[nan nan nan nan],[nan nan nan nan],[.55 .55 .60],'EdgeColor',[.65 .65 .70],'DisplayName','Q_G (GPU待处理)');
+        patch(ax2,[nan nan nan nan],[nan nan nan nan],[.75 .82 .92],'EdgeColor',[.80 .88 .95],'DisplayName','Q_J (D2S待传结果)');
+        lgh=legend(ax2,'Location','northeast','TextColor',FG,'FontSize',8); lgh.Color=AXBG; lgh.EdgeColor=GC;
+
+        if n_tr>0
+            rlines={'D2D 卸载 (src→dst  帧数 跳数 score):'};
+            for ti=1:n_tr
+                if ti<=numel(sd(t).paths)&&~isempty(sd(t).paths{ti})
+                    ps=strjoin(arrayfun(@(n)sprintf('U%d',n),sd(t).paths{ti},'UniformOutput',false),'→');
+                    nh=length(sd(t).paths{ti})-1;
+                else, ps=sprintf('U%d→U%d',trs(ti,1),trs(ti,2)); nh=1; end
+                sc=0; if ti<=numel(sd(t).scores), sc=sd(t).scores(ti); end
+                rlines{end+1}=sprintf('[%d] %-20s %4d帧 %d跳 sc=%4.0f',ti,ps,trs(ti,3),nh,sc); %#ok
+            end
+            text(ax2,.1,.8,strjoin(rlines,newline),'Units','normalized','HorizontalAlignment','left','VerticalAlignment','bottom','Color',[.99 .78 .18],'FontSize',7.0,'BackgroundColor',[.09 .10 .15],'Margin',5.0);
+        end
+        sgtitle(sprintf('[算法A-协同]  时隙 t=%d | 时间 %ds | %s',t,t*tau,phase),'Color',FG,'FontSize',10.5,'FontWeight','bold');
+        drawnow;
+        
+        frame = getframe(fig_s);
+        writeVideo(vid, frame);
+    end
+end
