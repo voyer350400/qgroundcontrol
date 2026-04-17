@@ -1,0 +1,237 @@
+openapi: 3.1.0
+info:
+  title: QGC Core Service API
+  version: 1.0.0
+  description: |
+    Bootstrap API for QGroundControl serviceization.
+servers:
+  - url: http://localhost:8080
+    description: Local development
+paths:
+  /api/v1/health:
+    get:
+      summary: Health check
+      operationId: getHealth
+      responses:
+        '200':
+          description: Service health
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HealthResponse'
+  /api/v1/sessions:
+    get:
+      summary: List active sessions
+      operationId: listSessions
+      responses:
+        '200':
+          description: Session list
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Session'
+    post:
+      summary: Create session
+      operationId: createSession
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateSessionRequest'
+      responses:
+        '201':
+          description: Session created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Session'
+  /api/v1/sessions/{sessionId}/vehicles:
+    get:
+      summary: List vehicles in session
+      operationId: listSessionVehicles
+      parameters:
+        - $ref: '#/components/parameters/SessionId'
+      responses:
+        '200':
+          description: Vehicles
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/VehicleSummary'
+  /api/v1/sessions/{sessionId}/vehicles/{vehicleId}/state:
+    get:
+      summary: Vehicle state snapshot
+      operationId: getVehicleState
+      parameters:
+        - $ref: '#/components/parameters/SessionId'
+        - $ref: '#/components/parameters/VehicleId'
+      responses:
+        '200':
+          description: Vehicle state
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/VehicleState'
+  /api/v1/sessions/{sessionId}/vehicles/{vehicleId}/commands/arm:
+    post:
+      summary: Set arming state (guarded command)
+      operationId: setArmingState
+      parameters:
+        - $ref: '#/components/parameters/SessionId'
+        - $ref: '#/components/parameters/VehicleId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [armed]
+              properties:
+                armed:
+                  type: boolean
+      responses:
+        '202':
+          description: Command accepted
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CommandReceipt'
+        '409':
+          description: Command rejected by policy
+components:
+  parameters:
+    SessionId:
+      name: sessionId
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    VehicleId:
+      name: vehicleId
+      in: path
+      required: true
+      schema:
+        type: integer
+        minimum: 1
+  schemas:
+    HealthResponse:
+      type: object
+      additionalProperties: false
+      required: [status, version, timestamp]
+      properties:
+        status:
+          type: string
+          enum: [ok]
+        version:
+          type: string
+        timestamp:
+          type: string
+          format: date-time
+    Session:
+      type: object
+      additionalProperties: false
+      required: [id, name, createdAt]
+      properties:
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
+        createdAt:
+          type: string
+          format: date-time
+    CreateSessionRequest:
+      type: object
+      additionalProperties: false
+      required: [name]
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 64
+    VehicleSummary:
+      type: object
+      additionalProperties: false
+      required: [id, label, firmware, connected]
+      properties:
+        id:
+          type: integer
+        label:
+          type: string
+        firmware:
+          type: string
+          enum: [PX4, ArduPilot, Generic]
+        connected:
+          type: boolean
+    VehicleState:
+      type: object
+      additionalProperties: false
+      required:
+        - vehicleId
+        - timestamp
+        - armed
+        - flightMode
+        - position
+        - battery
+        - link
+      properties:
+        vehicleId:
+          type: integer
+        timestamp:
+          type: string
+          format: date-time
+        armed:
+          type: boolean
+        flightMode:
+          type: string
+        position:
+          type: object
+          additionalProperties: false
+          required: [lat, lon, altMsl]
+          properties:
+            lat:
+              type: number
+            lon:
+              type: number
+            altMsl:
+              type: number
+        battery:
+          type: object
+          additionalProperties: false
+          required: [percent, voltage]
+          properties:
+            percent:
+              type: number
+              minimum: 0
+              maximum: 100
+            voltage:
+              type: number
+        link:
+          type: object
+          additionalProperties: false
+          required: [rssi, lossPercent]
+          properties:
+            rssi:
+              type: integer
+            lossPercent:
+              type: number
+              minimum: 0
+              maximum: 100
+    CommandReceipt:
+      type: object
+      additionalProperties: false
+      required: [requestId, acceptedAt]
+      properties:
+        requestId:
+          type: string
+          format: uuid
+        acceptedAt:
+          type: string
+          format: date-time
