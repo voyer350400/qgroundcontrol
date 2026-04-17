@@ -1,0 +1,73 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://qgroundcontrol.com/schemas/server/vehicle-state-event.json",
+  "title": "VehicleStateEvent",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "type",
+    "sessionId",
+    "vehicleId",
+    "timestamp",
+    "payload"
+  ],
+  "properties": {
+    "type": {
+      "type": "string",
+      "const": "vehicle.state.updated"
+    },
+    "sessionId": {
+      "type": "string",
+      "format": "uuid"
+    },
+    "vehicleId": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "timestamp": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "payload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["armed", "flightMode", "position", "battery", "link"],
+      "properties": {
+        "armed": {
+          "type": "boolean"
+        },
+        "flightMode": {
+          "type": "string"
+        },
+        "position": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["lat", "lon", "altMsl"],
+          "properties": {
+            "lat": { "type": "number" },
+            "lon": { "type": "number" },
+            "altMsl": { "type": "number" }
+          }
+        },
+        "battery": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["percent", "voltage"],
+          "properties": {
+            "percent": { "type": "number", "minimum": 0, "maximum": 100 },
+            "voltage": { "type": "number" }
+          }
+        },
+        "link": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["rssi", "lossPercent"],
+          "properties": {
+            "rssi": { "type": "integer" },
+            "lossPercent": { "type": "number", "minimum": 0, "maximum": 100 }
+          }
+        }
+      }
+    }
+  }
+}
